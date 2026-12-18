@@ -12,9 +12,9 @@ npm run generate   # static site in .output/public, as the deploy builds it
 
 | Push to | Deploys |
 |---|---|
-| `develop` | dev |
-| `staging` | staging |
-| `main` | production |
+| `nonprod` | nonprod |
+| `nonprod-qa` | nonprod-qa |
+| `main` | main (production) |
 
 Or run **Actions → deploy → Run workflow** and pick an environment.
 
@@ -23,6 +23,6 @@ Or run **Actions → deploy → Run workflow** and pick an environment.
 | Level | Variable |
 |---|---|
 | Repository | `AWS_OIDC_ROLE_ARN`, `AWS_REGION`, `TF_STATE_BUCKET` |
-| Environment (`dev`, `staging`, `production`) | `S3_BUCKET_NAME`, `CF_DESCRIPTION` |
+| Environment (`nonprod`, `nonprod-qa`, `main`) | `S3_BUCKET_NAME`, `CF_DESCRIPTION` |
 
 The first deploy of an environment creates its bucket, CloudFront distribution and function (about 5–10 minutes). Later deploys upload the new build and clear the cache. Settings, safety checks and the AWS access the role needs are described in [infra/README.md](infra/README.md).

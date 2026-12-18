@@ -33,7 +33,7 @@ const features = [
 ]
 
 const steps = [
-  { title: 'Push', text: 'to develop, staging or main' },
+  { title: 'Push', text: 'to nonprod, nonprod-qa or main' },
   { title: 'Check', text: 'required GitHub variables' },
   { title: 'Build', text: 'nuxi generate' },
   { title: 'Sign in', text: 'GitHub OIDC → AWS role' },

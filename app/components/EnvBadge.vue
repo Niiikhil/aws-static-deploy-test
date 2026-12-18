@@ -2,9 +2,9 @@
 const { deployEnv } = useRuntimeConfig().public
 
 const colors: Record<string, string> = {
-  production: '#00dc82',
-  staging: '#f59e0b',
-  dev: '#38bdf8',
+  main: '#00dc82',
+  'nonprod-qa': '#f59e0b',
+  nonprod: '#38bdf8',
 }
 const color = colors[deployEnv] ?? '#9ca3af'
 </script>
