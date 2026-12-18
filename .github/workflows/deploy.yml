@@ -1,0 +1,410 @@
+# Builds this Nuxt site, creates/updates its AWS infrastructure (infra/), and
+# deploys it. Required GitHub variables (repo level, or on each environment):
+#   AWS_OIDC_ROLE_ARN   IAM role GitHub signs in to (from the AWS account owner)
+#   AWS_REGION          e.g. us-east-1
+#   TF_STATE_BUCKET     S3 bucket for Terraform state (from the AWS account owner)
+#   S3_BUCKET_NAME      this environment's bucket (set per environment)
+#   CF_DESCRIPTION      this environment's CloudFront description (per environment)
+# Missing or malformed values stop the deploy before anything is built.
+#
+#   pull request       -> build + Terraform checks (no AWS access)
+#   push to develop    -> deploy "dev"
+#   push to staging    -> deploy "staging"
+#   push to main       -> deploy "production"
+#   manual run         -> deploy the chosen environment
+#
+# Change the branch -> environment mapping in the "resolve" job below.
+# Everything else is optional; see infra/README.md.
+name: deploy
+
+on:
+  pull_request:
+  push:
+    branches: [main, staging, develop]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Environment to deploy
+        type: choice
+        options: [dev, staging, production]
+
+permissions:
+  contents: read
+
+env:
+  TERRAFORM_VERSION: 1.15.8
+
+jobs:
+  # ---------------------------------------------------------------------------
+  check:
+    name: build + terraform checks
+    # Skipped in the template repository itself; runs in repos created from it.
+    if: github.event_name == 'pull_request' && !github.event.repository.is_template
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: terraform fmt / validate / test
+        working-directory: infra
+        run: |
+          terraform fmt -check -recursive -diff
+          terraform init -backend=false -input=false >/dev/null
+          terraform validate -no-color
+          terraform test -no-color
+
+      - uses: ./.github/actions/nuxt-build
+        with:
+          vars-json: ${{ toJSON(vars) }}
+
+  # ---------------------------------------------------------------------------
+  resolve:
+    if: github.event_name != 'pull_request' && !github.event.repository.is_template
+    runs-on: ubuntu-latest
+    outputs:
+      environment: ${{ steps.r.outputs.environment }}
+      project: ${{ steps.r.outputs.project }}
+    steps:
+      - id: r
+        env:
+          INPUT_ENV: ${{ inputs.environment }}
+          PROJECT_NAME: ${{ vars.PROJECT_NAME }}
+        run: |
+          if [ -n "$INPUT_ENV" ]; then
+            env="$INPUT_ENV"
+          else
+            case "$GITHUB_REF_NAME" in
+              main)          env=production ;;
+              staging)       env=staging ;;
+              develop | dev) env=dev ;;
+              *) echo "::error::No environment mapped for branch $GITHUB_REF_NAME"; exit 1 ;;
+            esac
+          fi
+
+          # Project slug: PROJECT_NAME, else the repository name, made safe
+          # for AWS resource names (lowercase, a-z0-9-, max 24 chars).
+          raw="${PROJECT_NAME:-${GITHUB_REPOSITORY#*/}}"
+          project=$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9-]+/-/g; s/^-+//' | cut -c1-24 | sed -E 's/-+$//')
+
+          echo "environment=$env" >> "$GITHUB_OUTPUT"
+          echo "project=$project" >> "$GITHUB_OUTPUT"
+          echo "Deploying **$project** to **$env**" >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
+  deploy:
+    name: deploy (${{ needs.resolve.outputs.environment }})
+    needs: resolve
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write # lets the job sign in to AWS via OIDC
+    # GitHub creates this environment automatically on first use. Add
+    # required reviewers to "production" in Settings > Environments to make
+    # production deploys wait for approval.
+    environment:
+      name: ${{ needs.resolve.outputs.environment }}
+      url: ${{ steps.tf.outputs.site_url }}
+    concurrency:
+      group: deploy-${{ needs.resolve.outputs.environment }}
+      cancel-in-progress: false
+    env:
+      PROJECT: ${{ needs.resolve.outputs.project }}
+      ENVIRONMENT: ${{ needs.resolve.outputs.environment }}
+      PREFIX: ${{ vars.RESOURCE_PREFIX || 'nuxt' }}
+      TF_IN_AUTOMATION: "true"
+      TF_INPUT: "false"
+      # Required settings (checked in the first step). CF_DISCRIPTION is
+      # accepted as a misspelling of CF_DESCRIPTION.
+      AWS_OIDC_ROLE_ARN: ${{ vars.AWS_OIDC_ROLE_ARN }}
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+      S3_BUCKET_NAME: ${{ vars.S3_BUCKET_NAME }}
+      CF_DESCRIPTION: ${{ vars.CF_DESCRIPTION || vars.CF_DISCRIPTION }}
+      # Step logs, read by .github/scripts/explain-aws-error.sh on failure.
+      LOG_DIR: ${{ github.workspace }}/.deploy-logs
+    steps:
+      - uses: actions/checkout@v4
+
+      # Fails fast, listing every problem at once, before the build or any AWS call.
+      - name: Check required GitHub variables
+        id: vars
+        env:
+          AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+        run: |
+          errors=0
+          fail() { echo "::error title=$1::$2"; errors=1; }
+          where="Set it under Settings > Environments > $ENVIRONMENT > Environment variables (or as a repository variable)."
+
+          for v in AWS_OIDC_ROLE_ARN AWS_REGION TF_STATE_BUCKET S3_BUCKET_NAME CF_DESCRIPTION; do
+            [ -n "$(tr -d '[:space:]' <<<"${!v}")" ] || fail "Missing $v" "GitHub variable $v is not set for the '$ENVIRONMENT' environment. $where"
+          done
+
+          if [ -n "$AWS_OIDC_ROLE_ARN" ]; then
+            if [[ "$AWS_OIDC_ROLE_ARN" =~ ^arn:aws(-[a-z]+)*:iam::([0-9]{12}):role/[A-Za-z0-9+=,.@_/-]+$ ]]; then
+              account="${BASH_REMATCH[2]}"
+              if [ -n "$AWS_ACCOUNT_ID" ] && [ "$AWS_ACCOUNT_ID" != "$account" ]; then
+                fail "Account mismatch" "AWS_ACCOUNT_ID ($AWS_ACCOUNT_ID) doesn't match the account in AWS_OIDC_ROLE_ARN ($account). Remove AWS_ACCOUNT_ID or correct one of them."
+              fi
+            else
+              fail "Invalid AWS_OIDC_ROLE_ARN" "'$AWS_OIDC_ROLE_ARN' is not an IAM role ARN. Expected arn:aws:iam::<12-digit account>:role/<role name>."
+            fi
+          fi
+
+          if [ -n "$AWS_REGION" ] && ! [[ "$AWS_REGION" =~ ^[a-z]{2}(-[a-z]+)+-[0-9]+$ ]]; then
+            fail "Invalid AWS_REGION" "'$AWS_REGION' is not an AWS region code, e.g. us-east-1."
+          fi
+
+          for v in TF_STATE_BUCKET S3_BUCKET_NAME; do
+            b="${!v}"
+            [ -n "$b" ] || continue
+            if ! [[ "$b" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]] || [[ "$b" == *..* ]] \
+               || [[ "$b" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || [[ "$b" == xn--* ]]; then
+              fail "Invalid $v" "'$b' is not a valid bucket name: 3-63 characters, lowercase letters, digits, '-' and '.', starting and ending with a letter or digit, no '..', not an IP address."
+            fi
+          done
+          if [ -n "$TF_STATE_BUCKET" ] && [ "$TF_STATE_BUCKET" = "$S3_BUCKET_NAME" ]; then
+            fail "Same bucket twice" "TF_STATE_BUCKET and S3_BUCKET_NAME are both '$S3_BUCKET_NAME'. Terraform state must be in a separate bucket: everything in the site bucket is public through CloudFront."
+          fi
+
+          if [ -n "$CF_DESCRIPTION" ] && [ "${#CF_DESCRIPTION}" -gt 128 ]; then
+            fail "Invalid CF_DESCRIPTION" "CF_DESCRIPTION is ${#CF_DESCRIPTION} characters; CloudFront allows at most 128."
+          fi
+
+          [ $errors -eq 0 ] || exit 1
+          echo "account_id=$account" >> "$GITHUB_OUTPUT"
+          mkdir -p "$LOG_DIR"
+          {
+            echo "| Setting | Value |"
+            echo "|---|---|"
+            echo "| Role | \`$AWS_OIDC_ROLE_ARN\` |"
+            echo "| Region | \`$AWS_REGION\` |"
+            echo "| Terraform state bucket | \`$TF_STATE_BUCKET\` |"
+            echo "| S3 bucket | \`$S3_BUCKET_NAME\` |"
+            echo "| CloudFront description | $CF_DESCRIPTION |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Build first: a broken build stops before any infrastructure changes.
+      - uses: ./.github/actions/nuxt-build
+        with:
+          vars-json: ${{ toJSON(vars) }}
+          secrets-json: ${{ toJSON(secrets) }}
+
+      - name: Sign in to AWS (OIDC)
+        id: aws
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_OIDC_ROLE_ARN }}
+          role-session-name: ${{ needs.resolve.outputs.project }}-${{ needs.resolve.outputs.environment }}-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Explain sign-in failure
+        if: failure() && steps.aws.outcome == 'failure'
+        run: |
+          echo "::error title=Can't assume $AWS_OIDC_ROLE_ARN::GitHub could not sign in to AWS with this role. Ask the AWS account owner to check that (1) the role exists; (2) the account has the OIDC identity provider token.actions.githubusercontent.com with audience sts.amazonaws.com; (3) the role's trust policy allows sts:AssumeRoleWithWebIdentity for the subject repo:${GITHUB_REPOSITORY}:environment:${ENVIRONMENT} (deploy jobs run in a GitHub environment, so a subject like repo:${GITHUB_REPOSITORY}:ref:refs/heads/main will NOT match). See infra/bootstrap/deploy-role-trust.json."
+          exit 1
+
+      - name: Check AWS account
+        env:
+          EXPECTED: ${{ steps.vars.outputs.account_id }}
+        run: |
+          actual=$(aws sts get-caller-identity --query Account --output text)
+          [ "$actual" = "$EXPECTED" ] || { echo "::error::Signed in to account $actual, but AWS_OIDC_ROLE_ARN names account $EXPECTED."; exit 1; }
+          echo "Signed in to account $actual as $AWS_OIDC_ROLE_ARN"
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: Terraform inputs from GitHub variables
+        env:
+          AWS_ACCOUNT_ID: ${{ steps.vars.outputs.account_id }}
+          RESOURCE_NAME: ${{ vars.RESOURCE_NAME }}
+          SPA_MODE: ${{ vars.SPA_MODE }}
+          REDIRECTS: ${{ vars.REDIRECTS }}
+          PRICE_CLASS: ${{ vars.PRICE_CLASS }}
+          WEB_ACL_ID: ${{ vars.WEB_ACL_ID }}
+          VARS_JSON: ${{ toJSON(vars) }}
+        run: |
+          put() { printf '%s<<__TFVAR_EOF__\n%s\n__TFVAR_EOF__\n' "$1" "$2" >> "$GITHUB_ENV"; }
+
+          put TF_VAR_project "$PROJECT"
+          put TF_VAR_environment "$ENVIRONMENT"
+          put TF_VAR_aws_account_id "$AWS_ACCOUNT_ID"
+          put TF_VAR_aws_region "$AWS_REGION"
+          put TF_VAR_repository "$GITHUB_REPOSITORY"
+          put TF_VAR_resource_prefix "$PREFIX"
+          put TF_VAR_bucket_name "$S3_BUCKET_NAME"
+          put TF_VAR_cloudfront_description "$CF_DESCRIPTION"
+
+          if [ -n "$RESOURCE_NAME" ];      then put TF_VAR_resource_name "$RESOURCE_NAME"; fi
+          if [ -n "$SPA_MODE" ];            then put TF_VAR_spa_mode "$SPA_MODE"; fi
+          if [ -n "$PRICE_CLASS" ];         then put TF_VAR_price_class "$PRICE_CLASS"; fi
+          if [ -n "$WEB_ACL_ID" ];          then put TF_VAR_web_acl_id "$WEB_ACL_ID"; fi
+          if [ -n "$REDIRECTS" ]; then
+            jq -e 'type == "object"' >/dev/null <<<"$REDIRECTS" || { echo "::error::REDIRECTS must be a JSON object, e.g. {\"/old\":\"/new\"}"; exit 1; }
+            put TF_VAR_redirects "$REDIRECTS"
+          fi
+
+          # Any other TF_VAR_* GitHub variable is passed through as-is.
+          jq -r 'to_entries[] | select(.key | startswith("TF_VAR_")) | "\(.key)<<__TFVAR_EOF__\n\(.value)\n__TFVAR_EOF__"' <<<"$VARS_JSON" >> "$GITHUB_ENV"
+
+      - name: Terraform init
+        working-directory: infra
+        env:
+          STATE_REGION: ${{ vars.TF_STATE_REGION || vars.AWS_REGION }}
+        run: |
+          # Terraform's record of what it created. Must exist before the first deploy.
+          bucket="$TF_STATE_BUCKET"
+          if ! out=$(aws s3api head-bucket --bucket "$bucket" --region "$STATE_REGION" 2>&1); then
+            if grep -q "404" <<<"$out"; then
+              echo "::error title=State bucket missing::Terraform state bucket '$bucket' doesn't exist in $STATE_REGION. Check TF_STATE_BUCKET (and TF_STATE_REGION if the bucket is in another region), or ask the AWS account owner to create it: private, versioned, encrypted."
+            elif grep -q "403" <<<"$out"; then
+              echo "::error title=State bucket not accessible::The role can't access Terraform state bucket '$bucket'. It needs s3:ListBucket on the bucket and s3:GetObject, s3:PutObject, s3:DeleteObject on its objects (see infra/bootstrap/deploy-role-policy.json). Also check that TF_STATE_BUCKET is spelled correctly."
+            else
+              echo "::error title=State bucket check failed::$out"
+            fi
+            exit 1
+          fi
+          terraform init \
+            -backend-config="bucket=$bucket" \
+            -backend-config="region=$STATE_REGION" \
+            -backend-config="key=${PROJECT}/${ENVIRONMENT}/terraform.tfstate"
+
+      - name: Terraform plan
+        id: plan
+        working-directory: infra
+        run: |
+          args=()
+          if [ -f "env/${ENVIRONMENT}.tfvars" ]; then args+=("-var-file=env/${ENVIRONMENT}.tfvars"); fi
+
+          set +e
+          terraform plan -no-color -lock-timeout=10m -detailed-exitcode -out=tfplan "${args[@]}" 2>&1 | tee "$LOG_DIR/plan.log"
+          code=${PIPESTATUS[0]}
+          set -e
+          [ $code -eq 0 ] || [ $code -eq 2 ] || exit $code
+          echo "changes=$([ $code -eq 2 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+          terraform show -json tfplan > plan.json
+          count() { jq "[.resource_changes[]? | select($1)] | length" plan.json; }
+          {
+            echo "### Infrastructure ($ENVIRONMENT)"
+            echo
+            echo "| Import | Create | Update | Delete/replace |"
+            echo "|---:|---:|---:|---:|"
+            echo "| $(count '.change.importing != null') | $(count '.change.actions == ["create"]') | $(count '.change.actions == ["update"]') | $(count '.change.actions | index("delete")') |"
+            echo
+            echo "<details><summary>Plan</summary>"
+            echo
+            echo '```'
+            terraform show -no-color tfplan | head -c 60000
+            echo '```'
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Guards against the two expensive mistakes:
+      #  1. deleting/replacing live infrastructure
+      #  2. creating a bucket or distribution that already exists in AWS but
+      #     isn't in this environment's state (e.g. made by hand, or the state
+      #     was lost) -> adopt it instead of building a duplicate
+      - name: Plan safety check
+        working-directory: infra
+        env:
+          ALLOW_DESTROY: ${{ vars.ALLOW_DESTROY }}
+        run: |
+          status=0
+          destructive=$(jq -r '.resource_changes[]? | select(.change.actions | index("delete")) | "  - \(.address) [\(.change.actions | join(" -> "))]"' plan.json)
+          if [ -n "$destructive" ]; then
+            if [ "$ALLOW_DESTROY" = "true" ]; then
+              echo "::warning::Deleting/replacing (ALLOW_DESTROY=true):"
+            else
+              echo "::error title=Blocked::This deploy would delete or replace infrastructure. If intended, set ALLOW_DESTROY=true on the '$ENVIRONMENT' environment for one run, then remove it."
+              status=1
+            fi
+            echo "$destructive"
+          fi
+
+          new_bucket=$(jq -r '.resource_changes[]? | select(.type == "aws_s3_bucket" and .change.actions == ["create"] and .change.importing == null) | .change.after.bucket' plan.json)
+          if [ -n "$new_bucket" ]; then
+            if out=$(aws s3api head-bucket --bucket "$new_bucket" 2>&1); then
+              echo "::error title=Bucket already exists::S3_BUCKET_NAME '$new_bucket' already exists in this AWS account but isn't managed by this environment. Choose a new S3_BUCKET_NAME, or, if this bucket is meant for this environment, take it over: set TF_VAR_adopt={\"bucket_name\":\"$new_bucket\"} on the '$ENVIRONMENT' environment."
+              status=1
+            elif grep -q "403" <<<"$out"; then
+              echo "::error title=Bucket name not available::S3 bucket names are global across all AWS accounts, and '$new_bucket' is already owned by another AWS account. Choose a different S3_BUCKET_NAME for the '$ENVIRONMENT' environment."
+              status=1
+            elif ! grep -q "404" <<<"$out"; then
+              echo "::error title=Bucket check failed::Couldn't check whether '$new_bucket' is free: $out"
+              status=1
+            fi
+          fi
+
+          new_dist=$(jq -r '.resource_changes[]? | select(.type == "aws_cloudfront_distribution" and .change.actions == ["create"] and .change.importing == null) | .change.after.comment' plan.json)
+          if [ -n "$new_dist" ]; then
+            if ! list=$(aws cloudfront list-distributions --output json 2>&1); then
+              echo "::error title=CloudFront check failed::Couldn't list CloudFront distributions to check for duplicates (the role needs cloudfront:ListDistributions): $list"
+              status=1
+            else
+              existing=$(jq -r --arg c "$new_dist" '[.DistributionList.Items[]? | select(.Comment == $c) | .Id] | join(", ")' <<<"$list")
+              if [ -n "$existing" ]; then
+                echo "::error title=CloudFront description in use::A CloudFront distribution with the description '$new_dist' already exists ($existing) but isn't managed by this environment. If it belongs to another environment or site, choose a different CF_DESCRIPTION. If it is this environment's site, take it over: set TF_VAR_adopt={\"distribution_id\":\"$existing\"} on the '$ENVIRONMENT' environment."
+                status=1
+              fi
+            fi
+          fi
+          exit $status
+
+      - name: Terraform apply
+        id: apply
+        if: steps.plan.outputs.changes == 'true'
+        working-directory: infra
+        run: |
+          set -o pipefail
+          terraform apply -no-color -lock-timeout=10m -auto-approve tfplan 2>&1 | tee "$LOG_DIR/apply.log"
+
+      # Turns AWS errors from plan/apply (missing permission, name taken,
+      # account not verified, ...) into a message saying what to fix.
+      - name: Explain AWS error
+        if: failure() && (steps.plan.outcome == 'failure' || steps.apply.outcome == 'failure')
+        env:
+          ROLE_ARN: ${{ env.AWS_OIDC_ROLE_ARN }}
+        run: bash .github/scripts/explain-aws-error.sh
+
+      - name: Read outputs
+        id: tf
+        working-directory: infra
+        run: |
+          out=$(terraform output -json)
+          for k in bucket_name distribution_id site_url; do
+            echo "$k=$(jq -r --arg k "$k" '.[$k].value' <<<"$out")" >> "$GITHUB_OUTPUT"
+          done
+
+      # New hashed assets first, then the HTML that references them, then
+      # remove old assets, so visitors never load HTML pointing at a missing file.
+      - name: Upload site
+        env:
+          BUCKET: ${{ steps.tf.outputs.bucket_name }}
+          OUT: .output/public
+          ASSETS: ${{ vars.NUXT_ASSETS_DIR || '_nuxt' }}
+        run: |
+          immutable="public,max-age=31536000,immutable"
+          if [ -d "$OUT/$ASSETS" ]; then
+            aws s3 sync "$OUT/$ASSETS" "s3://$BUCKET/$ASSETS" --cache-control "$immutable" --no-progress
+          fi
+          aws s3 sync "$OUT" "s3://$BUCKET" --exclude "$ASSETS/*" \
+            --cache-control "public,max-age=0,must-revalidate" --delete --no-progress
+          if [ -d "$OUT/$ASSETS" ]; then
+            aws s3 sync "$OUT/$ASSETS" "s3://$BUCKET/$ASSETS" --cache-control "$immutable" --delete --no-progress
+          fi
+
+      - name: Invalidate CloudFront
+        env:
+          DISTRIBUTION_ID: ${{ steps.tf.outputs.distribution_id }}
+          SITE_URL: ${{ steps.tf.outputs.site_url }}
+        run: |
+          aws cloudfront create-invalidation --distribution-id "$DISTRIBUTION_ID" --paths '/*' --query 'Invalidation.Id' --output text
+          echo "### Live: $SITE_URL" >> "$GITHUB_STEP_SUMMARY"
